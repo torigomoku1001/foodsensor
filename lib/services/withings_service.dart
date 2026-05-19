@@ -30,29 +30,46 @@ class WithingsService {
   );
 
   Future<WithingsToken> authenticate({String? state}) async {
+    final requestState = state ?? _generateRandomState();
     final authorizationUri = _authorizeEndpoint.replace(
       queryParameters: {
         'response_type': 'code',
         'client_id': clientId,
         'redirect_uri': redirectUri,
         'scope': scope,
-        if (state != null) 'state': state,
+        'state': requestState,
       },
     );
 
     final callback = await FlutterWebAuth2.authenticate(
       url: authorizationUri.toString(),
       callbackUrlScheme: Uri.parse(redirectUri).scheme,
+      options: const FlutterWebAuth2Options(
+        preferEphemeral: true,
+      ),
     );
 
-    final callbackUri = Uri.parse(callback);
+    final decodedCallback = Uri.decodeFull(callback);
+    final callbackUri = Uri.parse(decodedCallback);
     final code = callbackUri.queryParameters['code'];
+    final error = callbackUri.queryParameters['error'];
+    final errorDesc = callbackUri.queryParameters['error_description'];
+
+    if (error != null) {
+      throw WithingsApiException('OAuth Error: $error. Description: $errorDesc');
+    }
 
     if (code == null || code.isEmpty) {
-      throw const WithingsApiException('Authorization code is missing.');
+      throw WithingsApiException('Authorization code is missing. Raw URL: $callback');
     }
 
     return exchangeCodeForToken(code);
+  }
+
+  String _generateRandomState() {
+    final random = Random.secure();
+    final values = List<int>.generate(16, (i) => random.nextInt(256));
+    return base64Url.encode(values);
   }
 
   Future<WithingsToken> exchangeCodeForToken(String authorizationCode) async {
@@ -97,7 +114,12 @@ class WithingsService {
         'Authorization': 'Bearer $accessToken',
         'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: {'action': 'getmeas', 'meastype': '1'},
+      body: {
+        'action': 'getmeas',
+        'meastypes': '1',
+        'category': '1',
+        'lastupdate': '0',
+      },
     );
 
     final decoded = jsonDecode(response.body) as Map<String, dynamic>;

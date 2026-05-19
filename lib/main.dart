@@ -1,4 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'services/withings_service.dart';
 
@@ -6,7 +11,56 @@ const _withingsClientId =
     '43bfa3f3b3bf992fda519ffc4198f0b8ecfc506e849968f0376cff7196387df1';
 const _withingsClientSecret =
     '526a7225e13d7bf80ab6af5e87f5805b1c2c1d7f4e884518ba8da8012cb90140';
-const _defaultThresholdKg = 1.0;
+
+class FoodItem {
+  final String id;
+  final String name;
+  final String emoji;
+  final double thresholdKg;
+  final String purchaseUrl;
+
+  const FoodItem({
+    required this.id,
+    required this.name,
+    required this.emoji,
+    required this.thresholdKg,
+    required this.purchaseUrl,
+  });
+}
+
+const List<FoodItem> _foodItems = [
+  FoodItem(
+    id: 'kiwi',
+    name: 'キウイ',
+    emoji: '🥝',
+    thresholdKg: 2.0, // 2kg
+    purchaseUrl:
+        'https://www.amazon.co.jp/s?k=%E3%82%AD%E3%82%A6%E3%82%A4%E3%83%95%E3%83%AB%E3%83%BC%E3%83%84',
+  ),
+  FoodItem(
+    id: 'yakisoba',
+    name: 'マルちゃん焼きそば',
+    emoji: '🥢',
+    thresholdKg: 2.0, // 2kg
+    purchaseUrl:
+        'https://www.amazon.co.jp/s?k=%E3%83%9E%E3%83%AB%E3%81%A1%E3%82%83%E3%82%93%E7%84%BC%E3%81%8D%E3%81%9D%E3%81%B0',
+  ),
+  FoodItem(
+    id: 'banana',
+    name: 'バナナ',
+    emoji: '🍌',
+    thresholdKg: 2.0, // 2kg
+    purchaseUrl: 'https://www.amazon.co.jp/s?k=%E3%83%9E%E3%83%8A%E3%83%8A',
+  ),
+  FoodItem(
+    id: 'cut_vegetables',
+    name: 'カット野菜',
+    emoji: '🥗',
+    thresholdKg: 2.0, // 2kg
+    purchaseUrl:
+        'https://www.amazon.co.jp/s?k=%E3%82%AB%E3%83%83%E3%83%88%E9%87%8E%E8%8F%9C',
+  ),
+];
 
 void main() {
   runApp(const MyApp());
@@ -44,11 +98,24 @@ class WithingsDemoPage extends StatefulWidget {
 
 class _WithingsDemoPageState extends State<WithingsDemoPage> {
   late final WithingsService _withingsService;
+  late final PageController _pageController;
 
-  WithingsToken? _token;
-  WithingsWeightMeasurement? _latestMeasurement;
-  bool _isLoading = false;
-  String? _errorMessage;
+  final Map<String, WithingsToken> _tokens = {};
+  final Map<String, WithingsWeightMeasurement> _measurements = {};
+  final Map<String, bool> _loadingStates = {};
+  final Map<String, String> _errorMessages = {};
+
+  // Simulation states
+  final Map<String, double> _simulatedWeights = {};
+  final Map<String, bool> _useSimulation = {};
+
+  // Auto Sync timer states
+  Timer? _autoSyncTimer;
+  bool _isAutoSyncEnabled = true;
+  DateTime? _lastAutoSyncTime;
+
+  double _pageValue = 0.0;
+  int _currentPageIndex = 0;
 
   @override
   void initState() {
@@ -57,22 +124,201 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       clientId: _withingsClientId,
       clientSecret: _withingsClientSecret,
     );
+    _pageController = PageController(viewportFraction: 0.82);
+    _pageController.addListener(() {
+      if (mounted) {
+        setState(() {
+          _pageValue = _pageController.page ?? 0.0;
+        });
+      }
+    });
+    _loadAllTokensAndFetch().then((_) {
+      if (_isAutoSyncEnabled) {
+        _startAutoSyncTimer();
+      }
+    });
   }
 
   @override
   void dispose() {
+    _autoSyncTimer?.cancel();
+    _pageController.dispose();
     _withingsService.dispose();
     super.dispose();
   }
 
-  Future<void> _signInAndFetch() async {
+  void _startAutoSyncTimer() {
+    _autoSyncTimer?.cancel();
+    // For demo purposes, we automatically sync weights every 30 seconds
+    _autoSyncTimer = Timer.periodic(const Duration(seconds: 30), (timer) {
+      if (_isAutoSyncEnabled && mounted) {
+        _performAutoSync();
+      }
+    });
+  }
+
+  Future<void> _performAutoSync() async {
+    bool hasUpdates = false;
+    for (final item in _foodItems) {
+      final token = _tokens[item.id];
+      final useSim = _useSimulation[item.id] ?? false;
+      // Only refresh from API if connected and NOT using in-app simulator
+      if (token != null && !useSim) {
+        hasUpdates = true;
+        await _refreshWeight(item.id);
+      }
+    }
+    if (mounted && hasUpdates) {
+      setState(() {
+        _lastAutoSyncTime = DateTime.now();
+      });
+    }
+  }
+
+  Future<void> _loadAllTokensAndFetch() async {
     setState(() {
-      _isLoading = true;
-      _errorMessage = null;
+      for (final item in _foodItems) {
+        _loadingStates[item.id] = true;
+        _errorMessages[item.id] = '';
+      }
+    });
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final item in _foodItems) {
+        final accessToken = prefs.getString('withings_access_token_${item.id}');
+        final refreshToken = prefs.getString(
+          'withings_refresh_token_${item.id}',
+        );
+        final scope = prefs.getString('withings_scope_${item.id}');
+        final tokenType = prefs.getString('withings_token_type_${item.id}');
+        final userId = prefs.getString('withings_user_id_${item.id}');
+        final expiresAtStr = prefs.getString('withings_expires_at_${item.id}');
+
+        if (accessToken != null &&
+            refreshToken != null &&
+            expiresAtStr != null) {
+          final expiresAt = DateTime.parse(expiresAtStr);
+          final now = DateTime.now().toUtc();
+
+          WithingsToken token;
+          if (expiresAt.isBefore(now)) {
+            try {
+              final newToken = await _withingsService.refreshToken(
+                refreshToken,
+              );
+              await _saveToken(item.id, newToken);
+              token = newToken;
+            } catch (e) {
+              if (mounted) {
+                setState(() {
+                  _errorMessages[item.id] = '自動更新失敗: $e';
+                });
+              }
+              continue;
+            }
+          } else {
+            final remainingSeconds = expiresAt.difference(now).inSeconds;
+            token = WithingsToken(
+              accessToken: accessToken,
+              refreshToken: refreshToken,
+              expiresInSeconds: remainingSeconds,
+              scope: scope ?? 'user.metrics',
+              tokenType: tokenType ?? 'Bearer',
+              userId: userId,
+            );
+          }
+
+          try {
+            final measurement = await _withingsService.fetchLatestWeight(
+              accessToken: token.accessToken,
+            );
+            if (mounted) {
+              setState(() {
+                _tokens[item.id] = token;
+                _measurements[item.id] = measurement;
+              });
+            }
+          } catch (e) {
+            if (mounted) {
+              setState(() {
+                _errorMessages[item.id] = 'データ取得失敗: $e';
+              });
+            }
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('Error loading tokens: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          for (final item in _foodItems) {
+            _loadingStates[item.id] = false;
+          }
+        });
+      }
+    }
+  }
+
+  Future<void> _saveToken(String foodId, WithingsToken token) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('withings_access_token_$foodId', token.accessToken);
+    await prefs.setString('withings_refresh_token_$foodId', token.refreshToken);
+    await prefs.setString('withings_scope_$foodId', token.scope);
+    await prefs.setString('withings_token_type_$foodId', token.tokenType);
+    if (token.userId != null) {
+      await prefs.setString('withings_user_id_$foodId', token.userId!);
+    } else {
+      await prefs.remove('withings_user_id_$foodId');
+    }
+    await prefs.setString(
+      'withings_expires_at_$foodId',
+      token.expiresAt.toIso8601String(),
+    );
+  }
+
+  Future<void> _disconnect(String foodId) async {
+    setState(() {
+      _loadingStates[foodId] = true;
+      _errorMessages[foodId] = '';
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('withings_access_token_$foodId');
+      await prefs.remove('withings_refresh_token_$foodId');
+      await prefs.remove('withings_scope_$foodId');
+      await prefs.remove('withings_token_type_$foodId');
+      await prefs.remove('withings_user_id_$foodId');
+      await prefs.remove('withings_expires_at_$foodId');
+
+      if (!mounted) return;
+      setState(() {
+        _tokens.remove(foodId);
+        _measurements.remove(foodId);
+      });
+    } catch (error) {
+      setState(() {
+        _errorMessages[foodId] = '連携の解除に失敗しました: $error';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loadingStates[foodId] = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _signInAndFetch(String foodId) async {
+    setState(() {
+      _loadingStates[foodId] = true;
+      _errorMessages[foodId] = '';
     });
 
     try {
       final token = await _withingsService.authenticate();
+      await _saveToken(foodId, token);
       final measurement = await _withingsService.fetchLatestWeight(
         accessToken: token.accessToken,
       );
@@ -82,40 +328,60 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       }
 
       setState(() {
-        _token = token;
-        _latestMeasurement = measurement;
+        _tokens[foodId] = token;
+        _measurements[foodId] = measurement;
       });
     } on WithingsApiException catch (error) {
       setState(() {
-        _errorMessage = error.message;
+        _errorMessages[foodId] = error.message;
       });
     } catch (error) {
       setState(() {
-        _errorMessage = error.toString();
+        _errorMessages[foodId] = error.toString();
       });
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
+          _loadingStates[foodId] = false;
         });
       }
     }
   }
 
-  Future<void> _refreshWeight() async {
-    final token = _token;
+  Future<void> _refreshWeight(String foodId) async {
+    final token = _tokens[foodId];
     if (token == null) {
       return;
     }
 
     setState(() {
-      _isLoading = true;
-      _errorMessage = null;
+      _loadingStates[foodId] = true;
+      _errorMessages[foodId] = '';
     });
 
     try {
+      WithingsToken currentToken = token;
+      final prefs = await SharedPreferences.getInstance();
+      final expiresAtStr = prefs.getString('withings_expires_at_$foodId');
+      if (expiresAtStr != null) {
+        final expiresAt = DateTime.parse(expiresAtStr);
+        if (expiresAt.isBefore(DateTime.now().toUtc())) {
+          // Token is expired. Refresh it.
+          final newToken = await _withingsService.refreshToken(
+            token.refreshToken,
+          );
+          await _saveToken(foodId, newToken);
+          currentToken = newToken;
+          if (mounted) {
+            setState(() {
+              _tokens[foodId] = newToken;
+            });
+          }
+        }
+      }
+
       final measurement = await _withingsService.fetchLatestWeight(
-        accessToken: token.accessToken,
+        accessToken: currentToken.accessToken,
       );
 
       if (!mounted) {
@@ -123,39 +389,52 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       }
 
       setState(() {
-        _latestMeasurement = measurement;
+        _measurements[foodId] = measurement;
       });
     } on WithingsApiException catch (error) {
       setState(() {
-        _errorMessage = error.message;
+        _errorMessages[foodId] = error.message;
       });
     } catch (error) {
       setState(() {
-        _errorMessage = error.toString();
+        _errorMessages[foodId] = error.toString();
       });
     } finally {
       if (mounted) {
         setState(() {
-          _isLoading = false;
+          _loadingStates[foodId] = false;
         });
       }
     }
   }
 
+  Future<void> _launchUrl(String urlString) async {
+    final url = Uri.parse(urlString);
+    if (await canLaunchUrl(url)) {
+      await launchUrl(url, mode: LaunchMode.externalApplication);
+    } else {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('ページを開けませんでした: $urlString')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final measurement = _latestMeasurement;
-    final isLowStock =
-        measurement != null &&
-        _withingsService.isBelowThreshold(
-          latestWeightKg: measurement.valueKg,
-          thresholdKg: _defaultThresholdKg,
-        );
-
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FoodSensor Demo'),
+        title: const Row(
+          children: [
+            Icon(Icons.kitchen_outlined, color: Color(0xFF005B4F)),
+            SizedBox(width: 8),
+            Text(
+              'FoodSensor',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 24),
+            ),
+          ],
+        ),
         backgroundColor: Colors.transparent,
+        elevation: 0,
       ),
       body: DecoratedBox(
         decoration: const BoxDecoration(
@@ -166,103 +445,528 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
           ),
         ),
         child: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
-              child: ListView(
-                padding: const EdgeInsets.all(24),
-                children: [
-                  Text(
-                    'Withings weight demo',
-                    style: Theme.of(context).textTheme.headlineMedium,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    'Withings OAuth でログインし、最新の重量を取得して閾値 1.0kg 以下かを判定します。',
-                    style: Theme.of(context).textTheme.bodyLarge,
-                  ),
-                  const SizedBox(height: 24),
-                  Card(
-                    elevation: 0,
-                    color: Colors.white.withValues(alpha: 0.9),
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '冷蔵庫内スマート管理',
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: const Color(0xFF2C3E35),
+                          ),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Withings重量センサーを用いて食材ごとの重量減少を検知し、残量に応じて自動購入ページへ誘導します。',
+                      style: TextStyle(color: Color(0xFF5A7065), fontSize: 13),
+                    ),
+                    const SizedBox(height: 12),
+                    // Auto Sync Settings Panel
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.6),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
                         children: [
-                          Text(
-                            '接続ステータス',
-                            style: Theme.of(context).textTheme.titleLarge,
+                          Icon(
+                            Icons.autorenew,
+                            size: 18,
+                            color: _isAutoSyncEnabled
+                                ? const Color(0xFF005B4F)
+                                : Colors.grey,
                           ),
-                          const SizedBox(height: 16),
-                          _StatusRow(
-                            label: 'OAuth',
-                            value: _token == null ? '未接続' : '接続済み',
-                          ),
-                          const SizedBox(height: 8),
-                          _StatusRow(
-                            label: 'Threshold',
-                            value:
-                                '${_defaultThresholdKg.toStringAsFixed(1)} kg',
-                          ),
-                          const SizedBox(height: 8),
-                          _StatusRow(
-                            label: 'Latest weight',
-                            value: measurement == null
-                                ? '未取得'
-                                : '${measurement.valueKg.toStringAsFixed(3)} kg',
-                          ),
-                          if (measurement != null) ...[
-                            const SizedBox(height: 8),
-                            _StatusRow(
-                              label: 'Measured at',
-                              value: measurement.measuredAt
-                                  .toLocal()
-                                  .toString(),
-                            ),
-                            const SizedBox(height: 16),
-                            Chip(
-                              label: Text(
-                                isLowStock ? '残量わずか: 通知対象' : '在庫あり: 通知不要',
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _isAutoSyncEnabled
+                                  ? '自動同期中 (30秒間隔) ${_lastAutoSyncTime != null ? "最終: ${_lastAutoSyncTime!.toLocal().toString().substring(11, 19)}" : ""}'
+                                  : '自動同期オフ',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF4A5B56),
+                                fontWeight: FontWeight.w500,
                               ),
-                              backgroundColor: isLowStock
-                                  ? const Color(0xFFFFD9C7)
-                                  : const Color(0xFFD8F1E2),
                             ),
-                          ],
-                          if (_errorMessage != null) ...[
-                            const SizedBox(height: 16),
-                            Text(
-                              _errorMessage!,
-                              style: const TextStyle(color: Color(0xFF8A1C1C)),
+                          ),
+                          const Text(
+                            '自動更新',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFF4A5B56),
                             ),
-                          ],
+                          ),
+                          const SizedBox(width: 4),
+                          SizedBox(
+                            height: 28,
+                            child: Switch.adaptive(
+                              value: _isAutoSyncEnabled,
+                              activeColor: const Color(0xFF005B4F),
+                              onChanged: (val) {
+                                setState(() {
+                                  _isAutoSyncEnabled = val;
+                                  if (val) {
+                                    _startAutoSyncTimer();
+                                    _performAutoSync();
+                                  } else {
+                                    _autoSyncTimer?.cancel();
+                                  }
+                                });
+                              },
+                            ),
+                          ),
                         ],
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                  FilledButton.icon(
-                    onPressed: _isLoading ? null : _signInAndFetch,
-                    icon: const Icon(Icons.login),
-                    label: Text(_isLoading ? '接続中...' : 'Withings にログイン'),
-                  ),
-                  const SizedBox(height: 12),
-                  OutlinedButton.icon(
-                    onPressed: _isLoading || _token == null
-                        ? null
-                        : _refreshWeight,
-                    icon: const Icon(Icons.sync),
-                    label: const Text('最新重量を再取得'),
-                  ),
-                  const SizedBox(height: 20),
-                  Text(
-                    'このデモでは Client ID / Secret をアプリ内に保持しています。本番ではサーバー側へ退避してください。',
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
+              const SizedBox(height: 4),
+              Expanded(
+                child: PageView.builder(
+                  controller: _pageController,
+                  itemCount: _foodItems.length,
+                  onPageChanged: (index) {
+                    setState(() {
+                      _currentPageIndex = index;
+                    });
+                  },
+                  itemBuilder: (context, index) {
+                    final item = _foodItems[index];
+                    final token = _tokens[item.id];
+                    final measurement = _measurements[item.id];
+                    final isLoading = _loadingStates[item.id] ?? false;
+                    final errorMessage = _errorMessages[item.id] ?? '';
+
+                    final isConnected = token != null;
+
+                    // Simulation logic
+                    final useSim = _useSimulation[item.id] ?? false;
+                    final hasWeight = measurement != null || useSim;
+                    final currentWeight = useSim
+                        ? (_simulatedWeights[item.id] ??
+                              (item.thresholdKg + 0.15))
+                        : (measurement?.valueKg ?? 0.0);
+
+                    final isLowStock =
+                        hasWeight && currentWeight <= item.thresholdKg;
+
+                    // Page transition scale effect
+                    double difference = (index - _pageValue).abs();
+                    double scale = 1.0 - (difference * 0.08).clamp(0.0, 1.0);
+                    double opacity = 1.0 - (difference * 0.25).clamp(0.0, 1.0);
+
+                    return Transform.scale(
+                      scale: scale,
+                      child: Opacity(
+                        opacity: opacity,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Card(
+                            elevation: 8,
+                            shadowColor: Colors.black.withOpacity(0.12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(28),
+                            ),
+                            color: Colors.white.withOpacity(0.93),
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  // Header Row (Emoji + Name)
+                                  Row(
+                                    children: [
+                                      Container(
+                                        width: 60,
+                                        height: 60,
+                                        decoration: const BoxDecoration(
+                                          color: Color(0xFFE2F0D9),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: Text(
+                                          item.emoji,
+                                          style: const TextStyle(fontSize: 32),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 16),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              item.name,
+                                              style: const TextStyle(
+                                                fontSize: 20,
+                                                fontWeight: FontWeight.bold,
+                                                color: Color(0xFF2C3E35),
+                                              ),
+                                            ),
+                                            const SizedBox(height: 4),
+                                            Text(
+                                              '警告値: ${item.thresholdKg.toStringAsFixed(2)} kg',
+                                              style: const TextStyle(
+                                                fontSize: 13,
+                                                color: Color(0xFF6B8075),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const Divider(
+                                    height: 24,
+                                    thickness: 1,
+                                    color: Color(0xFFE2EDE7),
+                                  ),
+
+                                  // Middle Status Box
+                                  Expanded(
+                                    child: SingleChildScrollView(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.spaceBetween,
+                                            children: [
+                                              const Text(
+                                                '接続ステータス',
+                                                style: TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Color(0xFF4A5B56),
+                                                ),
+                                              ),
+                                              // Simulation Toggle Checkbox
+                                              Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Checkbox(
+                                                    value: useSim,
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                    onChanged: (val) {
+                                                      setState(() {
+                                                        _useSimulation[item
+                                                                .id] =
+                                                            val ?? false;
+                                                        if (val == true &&
+                                                            !_simulatedWeights
+                                                                .containsKey(
+                                                                  item.id,
+                                                                )) {
+                                                          _simulatedWeights[item
+                                                                  .id] =
+                                                              item.thresholdKg +
+                                                              0.15;
+                                                        }
+                                                      });
+                                                    },
+                                                  ),
+                                                  const Text(
+                                                    '模擬テスト',
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color: Color(0xFF005B4F),
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 8),
+                                          _StatusRow(
+                                            label: 'OAuth 接続',
+                                            value: isConnected ? '接続済み' : '未接続',
+                                            valueColor: isConnected
+                                                ? const Color(0xFF2E7D32)
+                                                : Colors.grey,
+                                          ),
+                                          const SizedBox(height: 8),
+                                          _StatusRow(
+                                            label: '現在重量',
+                                            value: !hasWeight
+                                                ? '未取得'
+                                                : '${currentWeight.toStringAsFixed(3)} kg${useSim ? " (模擬)" : ""}',
+                                            valueColor: useSim
+                                                ? const Color(0xFF005B4F)
+                                                : null,
+                                          ),
+                                          if (useSim) ...[
+                                            const SizedBox(height: 4),
+                                            Slider(
+                                              value: currentWeight.clamp(
+                                                0.0,
+                                                2.0,
+                                              ),
+                                              min: 0.0,
+                                              max: 2.0,
+                                              divisions: 40,
+                                              activeColor: const Color(
+                                                0xFF005B4F,
+                                              ),
+                                              label:
+                                                  '${currentWeight.toStringAsFixed(2)} kg',
+                                              onChanged: (val) {
+                                                setState(() {
+                                                  _simulatedWeights[item.id] =
+                                                      val;
+                                                });
+                                              },
+                                            ),
+                                          ],
+                                          if (measurement != null &&
+                                              !useSim) ...[
+                                            const SizedBox(height: 8),
+                                            _StatusRow(
+                                              label: '測定日時',
+                                              value: measurement.measuredAt
+                                                  .toLocal()
+                                                  .toString()
+                                                  .substring(0, 19),
+                                            ),
+                                          ],
+                                          if (hasWeight) ...[
+                                            const SizedBox(height: 12),
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 16,
+                                                    vertical: 10,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: isLowStock
+                                                    ? const Color(0xFFFFEBE1)
+                                                    : const Color(0xFFE8F5E9),
+                                                borderRadius:
+                                                    BorderRadius.circular(16),
+                                                border: Border.all(
+                                                  color: isLowStock
+                                                      ? const Color(0xFFFFCCBC)
+                                                      : const Color(0xFFC8E6C9),
+                                                ),
+                                              ),
+                                              child: Row(
+                                                children: [
+                                                  Icon(
+                                                    isLowStock
+                                                        ? Icons
+                                                              .warning_amber_rounded
+                                                        : Icons
+                                                              .check_circle_outline,
+                                                    color: isLowStock
+                                                        ? const Color(
+                                                            0xFFE64A19,
+                                                          )
+                                                        : const Color(
+                                                            0xFF2E7D32,
+                                                          ),
+                                                    size: 20,
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    isLowStock
+                                                        ? '残量わずか: 購入対象'
+                                                        : '在庫あり: 順調',
+                                                    style: TextStyle(
+                                                      fontWeight:
+                                                          FontWeight.bold,
+                                                      color: isLowStock
+                                                          ? const Color(
+                                                              0xFFD84315,
+                                                            )
+                                                          : const Color(
+                                                              0xFF2E7D32,
+                                                            ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                          if (errorMessage.isNotEmpty) ...[
+                                            const SizedBox(height: 12),
+                                            Text(
+                                              errorMessage,
+                                              style: const TextStyle(
+                                                color: Color(0xFFC62828),
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+
+                                  const SizedBox(height: 16),
+
+                                  // Bottom Buttons
+                                  if (isLoading)
+                                    const Center(
+                                      child: Padding(
+                                        padding: EdgeInsets.symmetric(
+                                          vertical: 12,
+                                        ),
+                                        child: CircularProgressIndicator(),
+                                      ),
+                                    )
+                                  else ...[
+                                    if (isLowStock) ...[
+                                      FilledButton.icon(
+                                        onPressed: () =>
+                                            _launchUrl(item.purchaseUrl),
+                                        icon: const Icon(Icons.shopping_cart),
+                                        label: const Text('Amazonで購入する'),
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: const Color(
+                                            0xFFFF9900,
+                                          ),
+                                          foregroundColor: Colors.white,
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 14,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              16,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                    ],
+                                    if (!isConnected)
+                                      FilledButton.icon(
+                                        onPressed: () =>
+                                            _signInAndFetch(item.id),
+                                        icon: const Icon(Icons.login),
+                                        label: Text('${item.name} センサーに接続'),
+                                        style: FilledButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 14,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              16,
+                                            ),
+                                          ),
+                                        ),
+                                      )
+                                    else
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: OutlinedButton.icon(
+                                              onPressed: () =>
+                                                  _refreshWeight(item.id),
+                                              icon: const Icon(
+                                                Icons.sync,
+                                                size: 18,
+                                              ),
+                                              label: const Text(
+                                                '再取得',
+                                                style: TextStyle(fontSize: 13),
+                                              ),
+                                              style: OutlinedButton.styleFrom(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      vertical: 12,
+                                                    ),
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: TextButton.icon(
+                                              onPressed: () =>
+                                                  _disconnect(item.id),
+                                              icon: const Icon(
+                                                Icons.logout,
+                                                size: 18,
+                                                color: Color(0xFFC62828),
+                                              ),
+                                              label: const Text(
+                                                '解除',
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  color: Color(0xFFC62828),
+                                                ),
+                                              ),
+                                              style: TextButton.styleFrom(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      vertical: 12,
+                                                    ),
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(12),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+
+              // Dots Indicator
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: _foodItems.asMap().entries.map((entry) {
+                  final index = entry.key;
+                  final isActive = _currentPageIndex == index;
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    margin: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 12,
+                    ),
+                    height: 8,
+                    width: isActive ? 24 : 8,
+                    decoration: BoxDecoration(
+                      color: isActive
+                          ? const Color(0xFF005B4F)
+                          : const Color(0xFFB0C5BA),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 16),
+            ],
           ),
         ),
       ),
@@ -271,10 +975,11 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
 }
 
 class _StatusRow extends StatelessWidget {
-  const _StatusRow({required this.label, required this.value});
+  const _StatusRow({required this.label, required this.value, this.valueColor});
 
   final String label;
   final String value;
+  final Color? valueColor;
 
   @override
   Widget build(BuildContext context) {
@@ -282,16 +987,21 @@ class _StatusRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          width: 120,
+          width: 100,
           child: Text(
             label,
-            style: Theme.of(
-              context,
-            ).textTheme.bodyMedium?.copyWith(color: const Color(0xFF4A5B56)),
+            style: const TextStyle(color: Color(0xFF758A81), fontSize: 13),
           ),
         ),
         Expanded(
-          child: Text(value, style: Theme.of(context).textTheme.bodyLarge),
+          child: Text(
+            value,
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 14,
+              color: valueColor ?? const Color(0xFF2C3E35),
+            ),
+          ),
         ),
       ],
     );

@@ -1,7 +1,6 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -16,49 +15,58 @@ class FoodItem {
   final String id;
   final String name;
   final String emoji;
-  final double thresholdKg;
+  final int thresholdDisplayGrams;
+  final String lowStockMessage;
   final String purchaseUrl;
 
   const FoodItem({
     required this.id,
     required this.name,
     required this.emoji,
-    required this.thresholdKg,
+    required this.thresholdDisplayGrams,
+    required this.lowStockMessage,
     required this.purchaseUrl,
   });
 }
 
+const double _withingsKgToDisplayGram = 100.0;
+
 const List<FoodItem> _foodItems = [
-  FoodItem(
-    id: 'kiwi',
-    name: 'キウイ',
-    emoji: '🥝',
-    thresholdKg: 2.0, // 2kg
-    purchaseUrl:
-        'https://www.amazon.co.jp/s?k=%E3%82%AD%E3%82%A6%E3%82%A4%E3%83%95%E3%83%AB%E3%83%BC%E3%83%84',
-  ),
-  FoodItem(
-    id: 'yakisoba',
-    name: 'マルちゃん焼きそば',
-    emoji: '🥢',
-    thresholdKg: 2.0, // 2kg
-    purchaseUrl:
-        'https://www.amazon.co.jp/s?k=%E3%83%9E%E3%83%AB%E3%81%A1%E3%82%83%E3%82%93%E7%84%BC%E3%81%8D%E3%81%9D%E3%81%B0',
-  ),
   FoodItem(
     id: 'banana',
     name: 'バナナ',
     emoji: '🍌',
-    thresholdKg: 2.0, // 2kg
-    purchaseUrl: 'https://www.amazon.co.jp/s?k=%E3%83%9E%E3%83%8A%E3%83%8A',
+    thresholdDisplayGrams: 650,
+    lowStockMessage: 'バナナラスト一房です',
+    purchaseUrl:
+        'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%83%90%E3%83%8A%E3%83%8A',
+  ),
+  FoodItem(
+    id: 'kiwi',
+    name: 'キウイ',
+    emoji: '🥝',
+    thresholdDisplayGrams: 100,
+    lowStockMessage: 'キウイの在庫がほとんどありません',
+    purchaseUrl:
+        'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%82%AD%E3%82%A6%E3%82%A4',
+  ),
+  FoodItem(
+    id: 'yakisoba',
+    name: 'マルちゃん焼きそば',
+    emoji: '🍜',
+    thresholdDisplayGrams: 450,
+    lowStockMessage: '今の袋が最後の袋です',
+    purchaseUrl:
+        'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%83%9E%E3%83%AB%E3%81%A1%E3%82%83%E3%82%93%E3%80%80%E7%84%BC%E3%81%9D%E3%81%B0',
   ),
   FoodItem(
     id: 'cut_vegetables',
     name: 'カット野菜',
     emoji: '🥗',
-    thresholdKg: 2.0, // 2kg
+    thresholdDisplayGrams: 150,
+    lowStockMessage: 'カット野菜の在庫がほとんどありません',
     purchaseUrl:
-        'https://www.amazon.co.jp/s?k=%E3%82%AB%E3%83%83%E3%83%88%E9%87%8E%E8%8F%9C',
+        'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%82%AB%E3%83%83%E3%83%88%E9%87%8E%E8%8F%9C',
   ),
 ];
 
@@ -81,7 +89,7 @@ class MyApp extends StatelessWidget {
     );
 
     return MaterialApp(
-      title: 'FoodSensor Demo',
+      title: 'FoodSensor',
       theme: theme,
       debugShowCheckedModeBanner: false,
       home: const WithingsDemoPage(),
@@ -99,6 +107,8 @@ class WithingsDemoPage extends StatefulWidget {
 class _WithingsDemoPageState extends State<WithingsDemoPage> {
   late final WithingsService _withingsService;
   late final PageController _pageController;
+  final FlutterLocalNotificationsPlugin _notificationsPlugin =
+      FlutterLocalNotificationsPlugin();
 
   final Map<String, WithingsToken> _tokens = {};
   final Map<String, WithingsWeightMeasurement> _measurements = {};
@@ -108,6 +118,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
   // Simulation states
   final Map<String, double> _simulatedWeights = {};
   final Map<String, bool> _useSimulation = {};
+  final Map<String, bool> _wasLowStock = {};
 
   // Auto Sync timer states
   Timer? _autoSyncTimer;
@@ -124,6 +135,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       clientId: _withingsClientId,
       clientSecret: _withingsClientSecret,
     );
+    unawaited(_initializeNotifications());
     _pageController = PageController(viewportFraction: 0.82);
     _pageController.addListener(() {
       if (mounted) {
@@ -155,6 +167,86 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
         _performAutoSync();
       }
     });
+  }
+
+  Future<void> _initializeNotifications() async {
+    const androidSettings = AndroidInitializationSettings(
+      '@mipmap/ic_launcher',
+    );
+    const iosSettings = DarwinInitializationSettings();
+    const settings = InitializationSettings(
+      android: androidSettings,
+      iOS: iosSettings,
+    );
+
+    await _notificationsPlugin.initialize(settings: settings);
+
+    final androidImplementation = _notificationsPlugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
+    await androidImplementation?.requestNotificationsPermission();
+
+    final iosImplementation = _notificationsPlugin
+        .resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin
+        >();
+    await iosImplementation?.requestPermissions(
+      alert: true,
+      badge: true,
+      sound: true,
+    );
+  }
+
+  double _toDisplayGrams(double withingsKg) =>
+      withingsKg * _withingsKgToDisplayGram;
+
+  String _formatDateLine(DateTime dt) {
+    final local = dt.toLocal();
+    final month = local.month.toString().padLeft(2, '0');
+    final day = local.day.toString().padLeft(2, '0');
+    return '${local.year}/$month/$day';
+  }
+
+  String _formatTimeLine(DateTime dt) {
+    final local = dt.toLocal();
+    final hour = local.hour.toString().padLeft(2, '0');
+    final minute = local.minute.toString().padLeft(2, '0');
+    final second = local.second.toString().padLeft(2, '0');
+    return '$hour:$minute:$second';
+  }
+
+  Future<void> _notifyLowStockIfNeeded(
+    FoodItem item,
+    double currentDisplayGrams,
+  ) async {
+    final isLowStock = currentDisplayGrams < item.thresholdDisplayGrams;
+    final wasLowStock = _wasLowStock[item.id] ?? false;
+    _wasLowStock[item.id] = isLowStock;
+
+    if (!isLowStock || wasLowStock) {
+      return;
+    }
+
+    const androidDetails = AndroidNotificationDetails(
+      'foodsensor_low_stock',
+      'FoodSensor Low Stock',
+      channelDescription: 'Notifies when food stock is below threshold',
+      importance: Importance.max,
+      priority: Priority.high,
+    );
+    const iosDetails = DarwinNotificationDetails();
+    const notificationDetails = NotificationDetails(
+      android: androidDetails,
+      iOS: iosDetails,
+    );
+
+    await _notificationsPlugin.show(
+      id: item.id.hashCode,
+      title: '${item.name} の在庫警告',
+      body: item.lowStockMessage,
+      notificationDetails: notificationDetails,
+    );
   }
 
   Future<void> _performAutoSync() async {
@@ -233,6 +325,10 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
             final measurement = await _withingsService.fetchLatestWeight(
               accessToken: token.accessToken,
             );
+            await _notifyLowStockIfNeeded(
+              item,
+              _toDisplayGrams(measurement.valueKg),
+            );
             if (mounted) {
               setState(() {
                 _tokens[item.id] = token;
@@ -296,6 +392,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       setState(() {
         _tokens.remove(foodId);
         _measurements.remove(foodId);
+        _wasLowStock.remove(foodId);
       });
     } catch (error) {
       setState(() {
@@ -322,6 +419,8 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       final measurement = await _withingsService.fetchLatestWeight(
         accessToken: token.accessToken,
       );
+      final item = _foodItems.firstWhere((food) => food.id == foodId);
+      await _notifyLowStockIfNeeded(item, _toDisplayGrams(measurement.valueKg));
 
       if (!mounted) {
         return;
@@ -383,6 +482,8 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
       final measurement = await _withingsService.fetchLatestWeight(
         accessToken: currentToken.accessToken,
       );
+      final item = _foodItems.firstWhere((food) => food.id == foodId);
+      await _notifyLowStockIfNeeded(item, _toDisplayGrams(measurement.valueKg));
 
       if (!mounted) {
         return;
@@ -556,13 +657,14 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                     // Simulation logic
                     final useSim = _useSimulation[item.id] ?? false;
                     final hasWeight = measurement != null || useSim;
-                    final currentWeight = useSim
+                    final currentDisplayGrams = useSim
                         ? (_simulatedWeights[item.id] ??
-                              (item.thresholdKg + 0.15))
-                        : (measurement?.valueKg ?? 0.0);
+                              (item.thresholdDisplayGrams + 30).toDouble())
+                        : _toDisplayGrams(measurement?.valueKg ?? 0.0);
 
                     final isLowStock =
-                        hasWeight && currentWeight <= item.thresholdKg;
+                        hasWeight &&
+                        currentDisplayGrams < item.thresholdDisplayGrams;
 
                     // Page transition scale effect
                     double difference = (index - _pageValue).abs();
@@ -619,7 +721,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                             ),
                                             const SizedBox(height: 4),
                                             Text(
-                                              '警告値: ${item.thresholdKg.toStringAsFixed(2)} kg',
+                                              '警告値: ${item.thresholdDisplayGrams} g',
                                               style: const TextStyle(
                                                 fontSize: 13,
                                                 color: Color(0xFF6B8075),
@@ -675,10 +777,22 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                                                 )) {
                                                           _simulatedWeights[item
                                                                   .id] =
-                                                              item.thresholdKg +
-                                                              0.15;
+                                                              (item.thresholdDisplayGrams +
+                                                                      30)
+                                                                  .toDouble();
                                                         }
                                                       });
+                                                      if (val == true) {
+                                                        unawaited(
+                                                          _notifyLowStockIfNeeded(
+                                                            item,
+                                                            _simulatedWeights[item
+                                                                    .id] ??
+                                                                item.thresholdDisplayGrams
+                                                                    .toDouble(),
+                                                          ),
+                                                        );
+                                                      }
                                                     },
                                                   ),
                                                   const Text(
@@ -707,7 +821,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                             label: '現在重量',
                                             value: !hasWeight
                                                 ? '未取得'
-                                                : '${currentWeight.toStringAsFixed(3)} kg${useSim ? " (模擬)" : ""}',
+                                                : '${currentDisplayGrams.toStringAsFixed(0)} g${useSim ? " (模擬)" : ""}',
                                             valueColor: useSim
                                                 ? const Color(0xFF005B4F)
                                                 : null,
@@ -715,35 +829,87 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                           if (useSim) ...[
                                             const SizedBox(height: 4),
                                             Slider(
-                                              value: currentWeight.clamp(
+                                              value: currentDisplayGrams.clamp(
                                                 0.0,
-                                                2.0,
+                                                1000.0,
                                               ),
                                               min: 0.0,
-                                              max: 2.0,
-                                              divisions: 40,
+                                              max: 1000.0,
+                                              divisions: 100,
                                               activeColor: const Color(
                                                 0xFF005B4F,
                                               ),
                                               label:
-                                                  '${currentWeight.toStringAsFixed(2)} kg',
+                                                  '${currentDisplayGrams.toStringAsFixed(0)} g',
                                               onChanged: (val) {
                                                 setState(() {
                                                   _simulatedWeights[item.id] =
                                                       val;
                                                 });
+                                                unawaited(
+                                                  _notifyLowStockIfNeeded(
+                                                    item,
+                                                    val,
+                                                  ),
+                                                );
                                               },
                                             ),
                                           ],
                                           if (measurement != null &&
                                               !useSim) ...[
                                             const SizedBox(height: 8),
-                                            _StatusRow(
-                                              label: '測定日時',
-                                              value: measurement.measuredAt
-                                                  .toLocal()
-                                                  .toString()
-                                                  .substring(0, 19),
+                                            Row(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                const SizedBox(
+                                                  width: 100,
+                                                  child: Text(
+                                                    '測定日時',
+                                                    style: TextStyle(
+                                                      color: Color(0xFF758A81),
+                                                      fontSize: 13,
+                                                    ),
+                                                  ),
+                                                ),
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      Text(
+                                                        _formatDateLine(
+                                                          measurement
+                                                              .measuredAt,
+                                                        ),
+                                                        style: const TextStyle(
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                          fontSize: 14,
+                                                          color: Color(
+                                                            0xFF2C3E35,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      Text(
+                                                        _formatTimeLine(
+                                                          measurement
+                                                              .measuredAt,
+                                                        ),
+                                                        style: const TextStyle(
+                                                          fontWeight:
+                                                              FontWeight.bold,
+                                                          fontSize: 14,
+                                                          color: Color(
+                                                            0xFF2C3E35,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ],
                                           if (hasWeight) ...[
@@ -786,7 +952,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                                   const SizedBox(width: 8),
                                                   Text(
                                                     isLowStock
-                                                        ? '残量わずか: 購入対象'
+                                                        ? item.lowStockMessage
                                                         : '在庫あり: 順調',
                                                     style: TextStyle(
                                                       fontWeight:
@@ -837,7 +1003,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                         onPressed: () =>
                                             _launchUrl(item.purchaseUrl),
                                         icon: const Icon(Icons.shopping_cart),
-                                        label: const Text('Amazonで購入する'),
+                                        label: const Text('西友で購入する'),
                                         style: FilledButton.styleFrom(
                                           backgroundColor: const Color(
                                             0xFFFF9900,

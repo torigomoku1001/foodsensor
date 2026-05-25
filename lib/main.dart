@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:workmanager/workmanager.dart';
 
 import 'services/withings_service.dart';
 
@@ -10,12 +11,16 @@ const _withingsClientId =
     '43bfa3f3b3bf992fda519ffc4198f0b8ecfc506e849968f0376cff7196387df1';
 const _withingsClientSecret =
     '526a7225e13d7bf80ab6af5e87f5805b1c2c1d7f4e884518ba8da8012cb90140';
+const _backgroundSyncTaskName = 'foodsensorBackgroundLowStockSync';
+const _backgroundWorkUniqueName = 'foodsensor_background_sync';
+const _lowStockStateKeyPrefix = 'foodsensor_low_stock_state_';
 
 class FoodItem {
   final String id;
   final String name;
   final String emoji;
   final int thresholdDisplayGrams;
+  final String referenceAmountLabel;
   final String lowStockMessage;
   final String purchaseUrl;
 
@@ -24,6 +29,7 @@ class FoodItem {
     required this.name,
     required this.emoji,
     required this.thresholdDisplayGrams,
+    required this.referenceAmountLabel,
     required this.lowStockMessage,
     required this.purchaseUrl,
   });
@@ -37,6 +43,7 @@ const List<FoodItem> _foodItems = [
     name: 'バナナ',
     emoji: '🍌',
     thresholdDisplayGrams: 650,
+    referenceAmountLabel: '一房約750g',
     lowStockMessage: 'バナナラスト一房です',
     purchaseUrl:
         'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%83%90%E3%83%8A%E3%83%8A',
@@ -45,8 +52,9 @@ const List<FoodItem> _foodItems = [
     id: 'kiwi',
     name: 'キウイ',
     emoji: '🥝',
-    thresholdDisplayGrams: 100,
-    lowStockMessage: 'キウイの在庫がほとんどありません',
+    thresholdDisplayGrams: 110,
+    referenceAmountLabel: '一個約110g',
+    lowStockMessage: 'キウイの在庫が少ないです',
     purchaseUrl:
         'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%82%AD%E3%82%A6%E3%82%A4',
   ),
@@ -55,6 +63,7 @@ const List<FoodItem> _foodItems = [
     name: 'マルちゃん焼きそば',
     emoji: '🍜',
     thresholdDisplayGrams: 450,
+    referenceAmountLabel: '一袋約500g',
     lowStockMessage: '今の袋が最後の袋です',
     purchaseUrl:
         'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%83%9E%E3%83%AB%E3%81%A1%E3%82%83%E3%82%93%E3%80%80%E7%84%BC%E3%81%9D%E3%81%B0',
@@ -64,13 +73,147 @@ const List<FoodItem> _foodItems = [
     name: 'カット野菜',
     emoji: '🥗',
     thresholdDisplayGrams: 150,
-    lowStockMessage: 'カット野菜の在庫がほとんどありません',
+    referenceAmountLabel: '一袋約150g',
+    lowStockMessage: 'カット野菜の在庫が少ないです',
     purchaseUrl:
         'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%82%AB%E3%83%83%E3%83%88%E9%87%8E%E8%8F%9C',
   ),
 ];
 
-void main() {
+NotificationDetails _buildLowStockNotificationDetails() {
+  const androidDetails = AndroidNotificationDetails(
+    'foodsensor_low_stock',
+    'FoodSensor Low Stock',
+    channelDescription: 'Notifies when food stock is below threshold',
+    importance: Importance.max,
+    priority: Priority.high,
+    visibility: NotificationVisibility.public,
+    channelShowBadge: true,
+  );
+  const iosDetails = DarwinNotificationDetails();
+  return const NotificationDetails(android: androidDetails, iOS: iosDetails);
+}
+
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((task, inputData) async {
+    if (task != _backgroundSyncTaskName) {
+      return true;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    final notifications = FlutterLocalNotificationsPlugin();
+    const settings = InitializationSettings(
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      iOS: DarwinInitializationSettings(),
+    );
+    await notifications.initialize(settings: settings);
+
+    final withingsService = WithingsService(
+      clientId: _withingsClientId,
+      clientSecret: _withingsClientSecret,
+    );
+
+    try {
+      for (final item in _foodItems) {
+        try {
+          final accessToken = prefs.getString(
+            'withings_access_token_${item.id}',
+          );
+          final refreshToken = prefs.getString(
+            'withings_refresh_token_${item.id}',
+          );
+          final scope = prefs.getString('withings_scope_${item.id}');
+          final tokenType = prefs.getString('withings_token_type_${item.id}');
+          final userId = prefs.getString('withings_user_id_${item.id}');
+          final expiresAtStr = prefs.getString(
+            'withings_expires_at_${item.id}',
+          );
+
+          if (accessToken == null ||
+              refreshToken == null ||
+              expiresAtStr == null) {
+            continue;
+          }
+
+          final expiresAt = DateTime.parse(expiresAtStr);
+          final now = DateTime.now().toUtc();
+
+          WithingsToken token;
+          if (expiresAt.isBefore(now)) {
+            final newToken = await withingsService.refreshToken(refreshToken);
+            await prefs.setString(
+              'withings_access_token_${item.id}',
+              newToken.accessToken,
+            );
+            await prefs.setString(
+              'withings_refresh_token_${item.id}',
+              newToken.refreshToken,
+            );
+            await prefs.setString('withings_scope_${item.id}', newToken.scope);
+            await prefs.setString(
+              'withings_token_type_${item.id}',
+              newToken.tokenType,
+            );
+            if (newToken.userId != null) {
+              await prefs.setString(
+                'withings_user_id_${item.id}',
+                newToken.userId!,
+              );
+            }
+            await prefs.setString(
+              'withings_expires_at_${item.id}',
+              newToken.expiresAt.toIso8601String(),
+            );
+            token = newToken;
+          } else {
+            final remainingSeconds = expiresAt.difference(now).inSeconds;
+            token = WithingsToken(
+              accessToken: accessToken,
+              refreshToken: refreshToken,
+              expiresInSeconds: remainingSeconds,
+              scope: scope ?? 'user.metrics',
+              tokenType: tokenType ?? 'Bearer',
+              userId: userId,
+            );
+          }
+
+          final measurement = await withingsService.fetchLatestWeight(
+            accessToken: token.accessToken,
+          );
+          final currentDisplayGrams =
+              measurement.valueKg * _withingsKgToDisplayGram;
+          final isLowStock = currentDisplayGrams < item.thresholdDisplayGrams;
+          final lowStockStateKey = '$_lowStockStateKeyPrefix${item.id}';
+          final wasLowStock = prefs.getBool(lowStockStateKey) ?? false;
+
+          if (isLowStock && !wasLowStock) {
+            await notifications.show(
+              id: item.id.hashCode,
+              title: '${item.name} の在庫警告',
+              body: item.lowStockMessage,
+              notificationDetails: _buildLowStockNotificationDetails(),
+            );
+          } else if (!isLowStock && wasLowStock) {
+            await notifications.cancel(id: item.id.hashCode);
+          }
+
+          await prefs.setBool(lowStockStateKey, isLowStock);
+        } catch (_) {
+          // Continue checking other items even if one item fails.
+        }
+      }
+    } finally {
+      withingsService.dispose();
+    }
+
+    return true;
+  });
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Workmanager().initialize(callbackDispatcher);
   runApp(const MyApp());
 }
 
@@ -104,7 +247,8 @@ class WithingsDemoPage extends StatefulWidget {
   State<WithingsDemoPage> createState() => _WithingsDemoPageState();
 }
 
-class _WithingsDemoPageState extends State<WithingsDemoPage> {
+class _WithingsDemoPageState extends State<WithingsDemoPage>
+    with WidgetsBindingObserver {
   late final WithingsService _withingsService;
   late final PageController _pageController;
   final FlutterLocalNotificationsPlugin _notificationsPlugin =
@@ -131,6 +275,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _withingsService = WithingsService(
       clientId: _withingsClientId,
       clientSecret: _withingsClientSecret,
@@ -147,16 +292,28 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
     _loadAllTokensAndFetch().then((_) {
       if (_isAutoSyncEnabled) {
         _startAutoSyncTimer();
+        unawaited(_registerBackgroundSync());
       }
     });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _autoSyncTimer?.cancel();
     _pageController.dispose();
     _withingsService.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) {
+      return;
+    }
+    if (state == AppLifecycleState.resumed && _isAutoSyncEnabled) {
+      unawaited(_performAutoSync());
+    }
   }
 
   void _startAutoSyncTimer() {
@@ -167,6 +324,21 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
         _performAutoSync();
       }
     });
+  }
+
+  Future<void> _registerBackgroundSync() async {
+    await Workmanager().registerPeriodicTask(
+      _backgroundWorkUniqueName,
+      _backgroundSyncTaskName,
+      existingWorkPolicy: ExistingPeriodicWorkPolicy.update,
+      frequency: const Duration(minutes: 15),
+      constraints: Constraints(networkType: NetworkType.connected),
+      initialDelay: const Duration(minutes: 1),
+    );
+  }
+
+  Future<void> _cancelBackgroundSync() async {
+    await Workmanager().cancelByUniqueName(_backgroundWorkUniqueName);
   }
 
   Future<void> _initializeNotifications() async {
@@ -220,32 +392,30 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
     FoodItem item,
     double currentDisplayGrams,
   ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final lowStockStateKey = '$_lowStockStateKeyPrefix${item.id}';
     final isLowStock = currentDisplayGrams < item.thresholdDisplayGrams;
-    final wasLowStock = _wasLowStock[item.id] ?? false;
+    final wasLowStock =
+        prefs.getBool(lowStockStateKey) ?? (_wasLowStock[item.id] ?? false);
     _wasLowStock[item.id] = isLowStock;
+    await prefs.setBool(lowStockStateKey, isLowStock);
 
-    if (!isLowStock || wasLowStock) {
+    if (!isLowStock) {
+      if (wasLowStock) {
+        await _notificationsPlugin.cancel(id: item.id.hashCode);
+      }
       return;
     }
 
-    const androidDetails = AndroidNotificationDetails(
-      'foodsensor_low_stock',
-      'FoodSensor Low Stock',
-      channelDescription: 'Notifies when food stock is below threshold',
-      importance: Importance.max,
-      priority: Priority.high,
-    );
-    const iosDetails = DarwinNotificationDetails();
-    const notificationDetails = NotificationDetails(
-      android: androidDetails,
-      iOS: iosDetails,
-    );
+    if (wasLowStock) {
+      return;
+    }
 
     await _notificationsPlugin.show(
       id: item.id.hashCode,
       title: '${item.name} の在庫警告',
       body: item.lowStockMessage,
-      notificationDetails: notificationDetails,
+      notificationDetails: _buildLowStockNotificationDetails(),
     );
   }
 
@@ -622,8 +792,10 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                   if (val) {
                                     _startAutoSyncTimer();
                                     _performAutoSync();
+                                    unawaited(_registerBackgroundSync());
                                   } else {
                                     _autoSyncTimer?.cancel();
+                                    unawaited(_cancelBackgroundSync());
                                   }
                                 });
                               },
@@ -720,12 +892,24 @@ class _WithingsDemoPageState extends State<WithingsDemoPage> {
                                               ),
                                             ),
                                             const SizedBox(height: 4),
-                                            Text(
-                                              '警告値: ${item.thresholdDisplayGrams} g',
-                                              style: const TextStyle(
-                                                fontSize: 13,
-                                                color: Color(0xFF6B8075),
-                                              ),
+                                            Row(
+                                              children: [
+                                                Text(
+                                                  '警告値: ${item.thresholdDisplayGrams} g',
+                                                  style: const TextStyle(
+                                                    fontSize: 13,
+                                                    color: Color(0xFF6B8075),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 10),
+                                                Text(
+                                                  item.referenceAmountLabel,
+                                                  style: const TextStyle(
+                                                    fontSize: 12,
+                                                    color: Color(0xFF7C8F86),
+                                                  ),
+                                                ),
+                                              ],
                                             ),
                                           ],
                                         ),

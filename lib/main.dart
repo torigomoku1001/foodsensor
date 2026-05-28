@@ -62,8 +62,8 @@ const List<FoodItem> _foodItems = [
     id: 'yakisoba',
     name: 'マルちゃん焼きそば',
     emoji: '🍜',
-    thresholdDisplayGrams: 450,
-    referenceAmountLabel: '一袋約500g',
+    thresholdDisplayGrams: 200,
+    referenceAmountLabel: '一袋約200g',
     lowStockMessage: '今の袋が最後の袋です',
     purchaseUrl:
         'https://netsuper.rakuten.co.jp/seiyu/search/?keyword=%E3%83%9E%E3%83%AB%E3%81%A1%E3%82%83%E3%82%93%E3%80%80%E7%84%BC%E3%81%9D%E3%81%B0',

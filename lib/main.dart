@@ -17,6 +17,7 @@ const _lowStockStateKeyPrefix = 'foodsensor_low_stock_state_';
 
 class FoodItem {
   final String id;
+  final int notificationId;
   final String name;
   final String emoji;
   final int thresholdDisplayGrams;
@@ -26,6 +27,7 @@ class FoodItem {
 
   const FoodItem({
     required this.id,
+    required this.notificationId,
     required this.name,
     required this.emoji,
     required this.thresholdDisplayGrams,
@@ -40,6 +42,7 @@ const double _withingsKgToDisplayGram = 100.0;
 const List<FoodItem> _foodItems = [
   FoodItem(
     id: 'banana',
+    notificationId: 1001,
     name: 'バナナ',
     emoji: '🍌',
     thresholdDisplayGrams: 650,
@@ -50,6 +53,7 @@ const List<FoodItem> _foodItems = [
   ),
   FoodItem(
     id: 'kiwi',
+    notificationId: 1002,
     name: 'キウイ',
     emoji: '🥝',
     thresholdDisplayGrams: 110,
@@ -60,6 +64,7 @@ const List<FoodItem> _foodItems = [
   ),
   FoodItem(
     id: 'yakisoba',
+    notificationId: 1003,
     name: 'マルちゃん焼きそば',
     emoji: '🍜',
     thresholdDisplayGrams: 200,
@@ -70,6 +75,7 @@ const List<FoodItem> _foodItems = [
   ),
   FoodItem(
     id: 'cut_vegetables',
+    notificationId: 1004,
     name: 'カット野菜',
     emoji: '🥗',
     thresholdDisplayGrams: 150,
@@ -183,19 +189,19 @@ void callbackDispatcher() {
           );
           final currentDisplayGrams =
               measurement.valueKg * _withingsKgToDisplayGram;
-          final isLowStock = currentDisplayGrams < item.thresholdDisplayGrams;
+          final isLowStock = currentDisplayGrams <= item.thresholdDisplayGrams;
           final lowStockStateKey = '$_lowStockStateKeyPrefix${item.id}';
           final wasLowStock = prefs.getBool(lowStockStateKey) ?? false;
 
           if (isLowStock && !wasLowStock) {
             await notifications.show(
-              id: item.id.hashCode,
+              id: item.notificationId,
               title: '${item.name} の在庫警告',
               body: item.lowStockMessage,
               notificationDetails: _buildLowStockNotificationDetails(),
             );
           } else if (!isLowStock && wasLowStock) {
-            await notifications.cancel(id: item.id.hashCode);
+            await notifications.cancel(id: item.notificationId);
           }
 
           await prefs.setBool(lowStockStateKey, isLowStock);
@@ -394,7 +400,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage>
   ) async {
     final prefs = await SharedPreferences.getInstance();
     final lowStockStateKey = '$_lowStockStateKeyPrefix${item.id}';
-    final isLowStock = currentDisplayGrams < item.thresholdDisplayGrams;
+    final isLowStock = currentDisplayGrams <= item.thresholdDisplayGrams;
     final wasLowStock =
         prefs.getBool(lowStockStateKey) ?? (_wasLowStock[item.id] ?? false);
     _wasLowStock[item.id] = isLowStock;
@@ -402,7 +408,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage>
 
     if (!isLowStock) {
       if (wasLowStock) {
-        await _notificationsPlugin.cancel(id: item.id.hashCode);
+        await _notificationsPlugin.cancel(id: item.notificationId);
       }
       return;
     }
@@ -412,7 +418,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage>
     }
 
     await _notificationsPlugin.show(
-      id: item.id.hashCode,
+      id: item.notificationId,
       title: '${item.name} の在庫警告',
       body: item.lowStockMessage,
       notificationDetails: _buildLowStockNotificationDetails(),
@@ -836,7 +842,7 @@ class _WithingsDemoPageState extends State<WithingsDemoPage>
 
                     final isLowStock =
                         hasWeight &&
-                        currentDisplayGrams < item.thresholdDisplayGrams;
+                        currentDisplayGrams <= item.thresholdDisplayGrams;
 
                     // Page transition scale effect
                     double difference = (index - _pageValue).abs();
